@@ -6,7 +6,7 @@ When an automated microscope camera drifts out of focus, a model trained only on
 
 ## Result
 
-Across a combined deployment test set of 9,120 sharp and out-of-focus nuclei images (`test_infocus` + `test_ood`), rejecting the 20% most uncertain predictions using calibrated total variance reduces mean absolute error (MAE) from 2.54 cells (random rejection at 80% coverage) to 1.66 cells—a **34.7% error reduction** (AURC 1.47 vs. 2.55 for random rejection, Spearman $\rho = 0.460$). On sharp in-focus test images (`F1`, $n=120$), the 5-member ensemble achieves 1.17 cells MAE compared to 25.83 cells for a constant training-mean predictor, and MAE rises monotonically with blur diameter up to 4.78 cells at `F48`. Crucially, decomposing uncertainty via the law of total variance shows that single-model aleatoric uncertainty stays nearly flat across blur (3.29 cells at `F1` to 3.23 cells at `F48`), whereas ensemble epistemic disagreement increases nearly fivefold from 1.25 cells (`F1`) to 6.11 cells (`F48`). Post-hoc scalar variance calibration fitted strictly on the in-focus validation split (`s = 0.543`) reduces in-focus test calibration error from 0.261 to 0.092 and Gaussian NLL from 2.24 to 1.84.
+Decomposing predictive uncertainty across defocus reveals a sharp split between its two sources: single-model aleatoric uncertainty is blind to blur (3.293 cells at `F1` vs. 3.234 cells at `F48`), whereas epistemic disagreement across independently trained ensemble members rises nearly fivefold from 1.247 cells (`F1`) to 6.106 cells (`F48`). Neither source alone suffices everywhere—in focus (`test_infocus`, $n=120$), aleatoric uncertainty ranks errors better than epistemic disagreement (AURC 1.024 vs. 1.120), while under defocus epistemic disagreement dominates (1.592 vs. 1.764)—so total variance outperforms both in every regime (0.930 in-focus AURC; 1.474 combined AURC). Consequently, rejecting the 20% most uncertain predictions on the combined deployment test set (`test_infocus` $\cup$ `test_ood`, $n=9{,}120$) cuts counting MAE from 2.542 cells (random rejection) to 1.661 cells, a **34.68% error reduction** (Spearman $\rho = 0.460$). However, while uncertainty ranking survives defocus, interval calibration does not: nominal 80% intervals calibrated in focus (`s = 0.543`) contain 85.4% of true counts at `F1` (90.0% on `test_infocus` alone) and decay monotonically to 64.3% at `F48` (77.4% across `test_ood`). This provides an independent reproduction, on a cleanly parameterised shift axis, of the dissociation between uncertainty ranking and calibration reported by Ovadia et al. (*Can You Trust Your Model's Uncertainty? Evaluating Predictive Uncertainty Under Dataset Shift*, NeurIPS 2019).
 
 ## Figures
 
@@ -25,6 +25,9 @@ Across a combined deployment test set of 9,120 sharp and out-of-focus nuclei ima
 ![Predicted vs true count](results/figures/05_pred_vs_true.png)
 *Figure 5. Ensemble predicted count versus ground-truth count across all test images (`n=9,120`), coloured by blur diameter, showing systematic undercounting under heavy blur at high cell counts.*
 
+![Calibrated coverage vs blur level](results/figures/06_coverage_vs_blur.png)
+*Figure 6. Calibrated Gaussian interval coverage (nominal 50%, 80%, 90%, 95%) across blur diameters, showing monotonic overconfidence under distribution shift.*
+
 ## Method
 
 ### Data and split rationale
@@ -37,7 +40,7 @@ Because the 25 samples within a well are replicate fields of the same simulated 
 
 Images are converted to grayscale, bilinearly resized to $384 \times 288$ ($\text{W} \times \text{H}$), scaled to $[0, 1]$, replicated across 3 channels, and normalised with ImageNet channel statistics. During training only, images receive random horizontal flips ($p=0.5$), random vertical flips ($p=0.5$, composing with horizontal flips to include $180^\circ$ rotation while preserving the $4:3$ aspect ratio), and additive Gaussian pixel noise ($\sigma = 0.01$). Cropping, scaling, geometric warps, contrast jitter, and any blur augmentation are excluded.
 
-Each ensemble member is an ImageNet-pretrained `resnet18` (`CountRegressor`) whose final linear layer is replaced with `nn.Linear(512, 2)` predicting $(\mu_z, \log \sigma^2_z)$ in standardised target space (mean `50.5`, computed strictly on `train`). `log_var_z` is clamped to $[-10, 10]$ before exponentiation in `denormalise`, which maps predictions back to cell units via $\mu = \mu_z \sigma_{\text{train}} + \mu_{\text{train}}$ and $\sigma^2 = \exp(\log \sigma^2_z)\sigma_{\text{train}}^2$.
+Each ensemble member is an ImageNet-pretrained `resnet18` (`CountRegressor`) whose final linear layer is replaced with `nn.Linear(512, 2)` predicting $(\mu_z, \log \sigma^2_z)$ in standardised target space (mean `50.5`, computed strictly on `train`). `log_var_z` is clamped to $[-10, 10]$ before exponentiation in `denormalise`, which maps predictions back to cell units via $\mu = \mu_z \sigma_{\text{train}} + \mu_{\text{train}}$ and $\sigma^2 = \exp(\log \sigma^2_z)\sigma_{\text{train}}^2$. On `test_infocus` (`F1`), the ensemble reaches 1.168 cells MAE compared with 25.833 cells for the constant-mean predictor.
 
 ### Loss, training, and ensemble
 
@@ -57,7 +60,7 @@ $$\text{NLL}(\alpha) = \frac{1}{2N}\sum_{i=1}^N \left[\log(2\pi \alpha \sigma_i^
 
 Setting $\frac{\partial \text{NLL}}{\partial \alpha} = \frac{1}{2N}\sum_{i=1}^N \left(\frac{1}{\alpha} - \frac{e_i^2}{\alpha^2 \sigma_i^2}\right) = 0$ gives the unique global minimiser $\alpha^* = \frac{1}{N}\sum_{i=1}^N \frac{e_i^2}{\sigma_i^2}$, i.e. $s = \sqrt{\frac{1}{N}\sum_{i=1}^N \frac{(y_i - \mu_i)^2}{\sigma_i^2}}$. Fitting strictly on `val` yields $s = 0.543$, improving `val` calibration error from 0.191 to 0.017 and `test_infocus` calibration error from 0.261 to 0.092.
 
-As external context (not a competitive claim, as classical segmentation solves a different task), the published CellProfiler counts (`BBBC005_results_bray.csv`) achieve 15.51 cells MAE over the 9,120 overlapping `w2` test fields (3.35 at `F1`, 18.48 at `F48`), compared with 2.54 cells MAE for the ensemble.
+As external in-domain context (not a competitive claim, as classical segmentation solves a different task), the published CellProfiler counts (`BBBC005_results_bray.csv`, `Image_Count_DetectedNuclei`) achieve 3.350 cells MAE on `test_infocus` (`F1`, $n=120$) compared with 1.168 cells MAE for the ensemble. Out-of-focus Bray comparisons were withdrawn because the published CellProfiler counts drop to zero on low-density fields at intermediate blur (`F7–F14`), producing non-monotonic errors driven by segmentation-thresholding artifacts whose pipeline parameters are outside our scope.
 
 ## Reproduction
 

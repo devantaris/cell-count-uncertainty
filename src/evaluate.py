@@ -10,11 +10,9 @@ from typing import Any, Dict, Iterable, List, Tuple
 import numpy as np
 import pandas as pd
 from scipy import stats
-import torch
 import yaml
 
 from src.calibrate import fit_variance_scale
-from src.data import index_dataset
 
 
 def risk_coverage(errors: np.ndarray, scores: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -212,22 +210,25 @@ def evaluate_bray_baseline(pred_df: pd.DataFrame, bray_csv_path: str) -> Dict[st
     if merged.empty:
         return {"note": f"0 overlapping fields with {bray_csv_path}"}
 
-    y = merged["cells"].to_numpy(dtype=np.float64)
-    bray_pred = merged[count_col].to_numpy(dtype=np.float64)
-    ens_pred = merged["mu_ens"].to_numpy(dtype=np.float64)
-    by_blur_bray = {}
-    for b, grp in merged.groupby("blur"):
-        by_blur_bray[str(int(b))] = {
-            "n": int(len(grp)),
-            "bray_mae": float(np.mean(np.abs(grp[count_col].to_numpy(dtype=np.float64) - grp["cells"].to_numpy(dtype=np.float64)))),
-            "ensemble_mae": float(np.mean(np.abs(grp["mu_ens"].to_numpy(dtype=np.float64) - grp["cells"].to_numpy(dtype=np.float64)))),
-        }
+    f1_df = merged[merged["blur"] == 1]
+    f1_bray_mae = float(
+        np.mean(np.abs(f1_df[count_col].to_numpy(dtype=np.float64) - f1_df["cells"].to_numpy(dtype=np.float64)))
+    )
+    f1_ens_mae = float(
+        np.mean(np.abs(f1_df["mu_ens"].to_numpy(dtype=np.float64) - f1_df["cells"].to_numpy(dtype=np.float64)))
+    )
     return {
-        "n_overlap": int(len(merged)),
-        "bray_mae": float(np.mean(np.abs(bray_pred - y))),
-        "ensemble_mae_on_overlap": float(np.mean(np.abs(ens_pred - y))),
+        "f1_test_infocus": {
+            "n": int(len(f1_df)),
+            "bray_mae": f1_bray_mae,
+            "ensemble_mae": f1_ens_mae,
+        },
         "bray_column": count_col,
-        "by_blur": by_blur_bray,
+        "out_of_focus_withdrawn_reason": (
+            "Published CellProfiler counts drop to 0 on low-density fields at intermediate blur (F7-F14), "
+            "producing non-monotonic OOD MAE (28.32 at F7 vs. 10.08 at F29) from thresholding artifacts "
+            "whose pipeline parameters are outside our scope; comparison is restricted to F1."
+        ),
     }
 
 
@@ -238,6 +239,7 @@ def evaluate_all(
     image_dir: str = "data/BBBC005_v1_images",
     runs_dir: str = "runs",
     out_path: str = "results/metrics.json",
+    bray_csv: str | None = None,
 ) -> Dict[str, Any]:
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -245,11 +247,23 @@ def evaluate_all(
     pred_df = pd.read_parquet(predictions_path)
     splits_df = pd.read_csv(splits_path)
 
+    existing_metrics: Dict[str, Any] = {}
+    out_file = Path(out_path)
+    if out_file.exists():
+        with open(out_file, "r", encoding="utf-8") as f:
+            existing_metrics = json.load(f)
+
     if Path(image_dir).exists():
+        from src.data import index_dataset
+
         full_df = index_dataset(image_dir)
         n_total = int(len(full_df))
         blur_levels = [int(b) for b in sorted(full_df["blur"].unique().tolist())]
         cell_counts = [int(c) for c in sorted(full_df["cells"].unique().tolist())]
+    elif "dataset" in existing_metrics:
+        n_total = int(existing_metrics["dataset"]["n_total"])
+        blur_levels = [int(b) for b in existing_metrics["dataset"]["blur_levels"]]
+        cell_counts = [int(c) for c in existing_metrics["dataset"]["cell_counts"]]
     else:
         n_total = int(len(splits_df))
         blur_levels = [int(b) for b in sorted(splits_df["blur"].unique().tolist())]
@@ -301,6 +315,30 @@ def evaluate_all(
 
     cal_test_inf = _cal_stats(test_inf_df)
     cal_val = _cal_stats(val_df)
+    cal_test_ood = _cal_stats(test_ood_df)
+    cal_blur_1_pooled = _cal_stats(pred_df[pred_df["blur"] == 1])
+
+    # Per-blur calibrated coverage across all prediction rows (val+test_infocus at F1; test_ood at F4..F48).
+    coverage_by_blur: Dict[str, Any] = {}
+    for blur_val, grp in pred_df.groupby("blur"):
+        y_b = grp["cells"].to_numpy(dtype=np.float64)
+        mu_b = grp["mu_ens"].to_numpy(dtype=np.float64)
+        v_cal_b = (s ** 2) * grp["var_total"].to_numpy(dtype=np.float64)
+        _, _, cerr_b = calibration_curve_and_error(y_b, mu_b, v_cal_b)
+        entry: Dict[str, Any] = {
+            "n": int(len(grp)),
+            "coverage": empirical_coverage(y_b, mu_b, v_cal_b, nominal_summary_levels),
+            "calibration_error": cerr_b,
+        }
+        if int(blur_val) == 1:
+            entry["includes_val"] = True
+            entry["note"] = "Pools val (n=120, used to fit s) and test_infocus (n=120)."
+            entry["test_infocus_only"] = {
+                "n": int(len(test_inf_df)),
+                "coverage": cal_test_inf["coverage_after"],
+                "calibration_error": cal_test_inf["calibration_error_after"],
+            }
+        coverage_by_blur[str(int(blur_val))] = entry
 
     # Accuracy per split & per blur level (on test_infocus + test_ood).
     by_blur: Dict[str, Any] = {}
@@ -317,22 +355,54 @@ def evaluate_all(
     selective_all = evaluate_selective(test_all_df, s=s, seed=int(cfg.get("seed", 0)))
     selective_inf = evaluate_selective(test_inf_df, s=s, seed=int(cfg.get("seed", 0)))
 
-    # Runtime from member checkpoints.
+    # Runtime from member checkpoints (or preserved from existing metrics.json when .pt files are absent).
     seeds = [int(x) for x in cfg["ensemble"]["seeds"]]
     train_mins = []
     devices = []
-    for m_seed in seeds:
-        ckpt_p = Path(runs_dir) / f"member_{m_seed}" / "best.pt"
-        if ckpt_p.exists():
-            ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=True)
-            train_mins.append(float(ckpt.get("train_minutes", 0.0)))
-            devices.append(str(ckpt.get("device", "")))
+    ckpt_paths = [Path(runs_dir) / f"member_{m_seed}" / "best.pt" for m_seed in seeds]
+    if any(p.exists() for p in ckpt_paths):
+        import torch
 
-    device_label = devices[0] if devices else ("cuda" if torch.cuda.is_available() else "cpu")
-    if device_label.startswith("cuda") and torch.cuda.is_available():
-        device_label = f"cuda ({torch.cuda.get_device_name(0)})"
+        for ckpt_p in ckpt_paths:
+            if ckpt_p.exists():
+                ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=True)
+                train_mins.append(float(ckpt.get("train_minutes", 0.0)))
+                devices.append(str(ckpt.get("device", "")))
 
-    bray_info = evaluate_bray_baseline(test_all_df, cfg["data"].get("bray_csv", "data/BBBC005_results_bray.csv"))
+        device_label = devices[0] if devices else ("cuda" if torch.cuda.is_available() else "cpu")
+        if device_label.startswith("cuda") and torch.cuda.is_available():
+            device_label = f"cuda ({torch.cuda.get_device_name(0)})"
+        runtime_info = {
+            "train_minutes_per_member": float(np.mean(train_mins)) if train_mins else 0.0,
+            "total_train_minutes": float(np.sum(train_mins)) if train_mins else 0.0,
+            "device": device_label,
+        }
+    elif "runtime" in existing_metrics:
+        runtime_info = existing_metrics["runtime"]
+    else:
+        runtime_info = {
+            "train_minutes_per_member": 0.0,
+            "total_train_minutes": 0.0,
+            "device": "cpu",
+        }
+
+    bray_path = bray_csv if bray_csv is not None else cfg["data"].get("bray_csv", "data/BBBC005_results_bray.csv")
+    bray_info = evaluate_bray_baseline(test_inf_df, bray_path)
+    if bray_info is None and "bray_comparison" in existing_metrics and isinstance(existing_metrics["bray_comparison"], dict):
+        # Preserve clean F1 comparison if CSV is absent locally.
+        prev = existing_metrics["bray_comparison"]
+        if "f1_test_infocus" in prev:
+            bray_info = prev
+        elif "by_blur" in prev and "1" in prev["by_blur"]:
+            bray_info = {
+                "f1_test_infocus": prev["by_blur"]["1"],
+                "bray_column": prev.get("bray_column", "Image_Count_DetectedNuclei"),
+                "out_of_focus_withdrawn_reason": (
+                    "Published CellProfiler counts drop to 0 on low-density fields at intermediate blur (F7-F14), "
+                    "producing non-monotonic OOD MAE (28.32 at F7 vs. 10.08 at F29) from thresholding artifacts "
+                    "whose pipeline parameters are outside our scope; comparison is restricted to F1."
+                ),
+            }
 
     metrics: Dict[str, Any] = {
         "config": {
@@ -358,7 +428,16 @@ def evaluate_all(
             "variance_scale_s": s,
             **cal_test_inf,
             "val": cal_val,
+            "test_ood": {
+                "n": int(len(test_ood_df)),
+                **cal_test_ood,
+            },
+            "blur_1_pooled": {
+                "n": int((pred_df["blur"] == 1).sum()),
+                **cal_blur_1_pooled,
+            },
         },
+        "coverage_by_blur": coverage_by_blur,
         "accuracy": {
             "val": accuracy_metrics(val_df["cells"].to_numpy(), val_df["mu_ens"].to_numpy()),
             "test_infocus": accuracy_metrics(test_inf_df["cells"].to_numpy(), test_inf_df["mu_ens"].to_numpy()),
@@ -376,14 +455,9 @@ def evaluate_all(
             **selective_all,
             "infocus_only": selective_inf,
         },
-        "runtime": {
-            "train_minutes_per_member": float(np.mean(train_mins)) if train_mins else 0.0,
-            "total_train_minutes": float(np.sum(train_mins)) if train_mins else 0.0,
-            "device": device_label,
-        },
+        "runtime": runtime_info,
     }
 
-    out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with open(out_file, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
@@ -408,6 +482,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     parser.add_argument("--image-dir", default="data/BBBC005_v1_images")
     parser.add_argument("--runs-dir", default="runs")
     parser.add_argument("--out", default="results/metrics.json")
+    parser.add_argument("--bray-csv", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     evaluate_all(
@@ -417,6 +492,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         image_dir=args.image_dir,
         runs_dir=args.runs_dir,
         out_path=args.out,
+        bray_csv=args.bray_csv,
     )
 
 

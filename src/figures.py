@@ -1,4 +1,4 @@
-"""Generate the five publication figures from results/predictions.parquet and results/metrics.json."""
+"""Generate the six publication figures from results/predictions.parquet and results/metrics.json."""
 
 from __future__ import annotations
 
@@ -196,6 +196,45 @@ def plot_pred_vs_true(pred_df: pd.DataFrame, out_dir: Path) -> None:
     plt.close(fig)
 
 
+def plot_coverage_vs_blur(metrics: Dict[str, Any], out_dir: Path) -> None:
+    cov_by_blur = metrics["coverage_by_blur"]
+    blurs = sorted(int(k) for k in cov_by_blur.keys())
+
+    levels = [
+        ("50", 50, PALETTE["orange"], "^"),
+        ("80", 80, PALETTE["blue"], "o"),
+        ("90", 90, PALETTE["green"], "s"),
+        ("95", 95, PALETTE["purple"], "D"),
+    ]
+
+    fig, ax = plt.subplots(figsize=(7.0, 4.6))
+    for key, nom_pct, color, marker in levels:
+        vals = [cov_by_blur[str(b)]["coverage"][key] * 100.0 for b in blurs]
+        ax.axhline(nom_pct, color=color, linestyle="--", linewidth=1.1, alpha=0.45)
+        ax.plot(
+            blurs,
+            vals,
+            marker=marker,
+            color=color,
+            linewidth=2.0,
+            markersize=5.5,
+            label=f"Nominal {nom_pct}%",
+        )
+
+    if blurs:
+        ax.axvline(blurs[0], color=PALETTE["vermillion"], linestyle=":", linewidth=1.5, alpha=0.8, label=f"Training domain (F{blurs[0]})")
+
+    ax.set_ylim(26, 102)
+    ax.set_xlabel("Blur filter diameter (pixels)")
+    ax.set_ylabel("Empirical interval coverage (%)")
+    ax.set_title("Calibrated Interval Coverage Under Defocus Shift")
+    ax.legend(frameon=False, loc="lower left", ncol=2)
+    _style_ax(ax)
+    fig.tight_layout()
+    fig.savefig(out_dir / "06_coverage_vs_blur.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
 def generate_figures(
     predictions_path: str = "results/predictions.parquet",
     metrics_path: str = "results/metrics.json",
@@ -213,7 +252,8 @@ def generate_figures(
     plot_calibration(metrics, out_path)
     plot_risk_coverage(metrics, out_path)
     plot_pred_vs_true(pred_df, out_path)
-    print(f"Saved 5 figures to {out_path}")
+    plot_coverage_vs_blur(metrics, out_path)
+    print(f"Saved 6 figures to {out_path}")
 
 
 def main(argv: Iterable[str] | None = None) -> None:
