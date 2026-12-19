@@ -10,3 +10,7 @@ runs/*
 !runs/member_*/
 runs/member_*/*
 !runs/member_*/history.csv
+runs_extrapolation/*
+!runs_extrapolation/member_*/
+runs_extrapolation/member_*/*
+!runs_extrapolation/member_*/history.csv

@@ -184,7 +184,28 @@ Spearman $\rho = 0.2260$ ($p = 0.0131$).
 
 ---
 
-## 7. Implementation Notes
+## 7. Count Extrapolation (Task 4 — `results_extrapolation/`)
+
+To test whether ensemble uncertainty detects a **novel target value** as well as a **novel imaging condition**, we trained an identical 5-member ensemble (`seeds 0–4`, `lr = 3e-4`, `1.59 min/member`) with the four highest cell counts (`87, 91, 96, 100`) held out of `train` ($n=300$) and `val` ($n=100$) entirely (`train_max_count = 83`), saving all outputs under `results_extrapolation/` so the primary `results/` remained untouched.
+
+### 7.1 In-Range vs. Held-Out Counts (`F1`)
+| Evaluation Slice | $n$ | MAE (cells) | Bias (cells) | $\sqrt{\mathrm{var}_{\mathrm{ale}}}$ | $\sqrt{\mathrm{var}_{\mathrm{epi}}}$ | $\sqrt{\mathrm{var}_{\mathrm{tot, cal}}}$ | 80% Calibrated Coverage | CE |
+|---|---|---|---|---|---|---|---|---|
+| In-range (`1–83`, `s21–25`) | 100 | 1.084 | +0.290 | 2.638 | 1.269 | 1.758 | 90.0% | 0.081 |
+| Held-out (`87–100`, all `F1`) | 100 | 3.016 | -2.798 | 4.509 | 1.630 | 2.868 | 60.0% | 0.118 |
+| Held-out (`87–100`, `s21–25`) | 20 | 2.521 | -2.245 | 4.588 | 1.550 | 2.902 | 80.0% | 0.053 |
+| Count `87` | 25 | 1.717 | -1.015 | 4.310 | 1.712 | 2.773 | 92.0% | 0.089 |
+| Count `91` | 25 | 2.960 | -2.872 | 4.509 | 1.762 | 2.892 | 56.0% | 0.105 |
+| Count `96` | 25 | 3.362 | -3.302 | 4.587 | 1.410 | 2.868 | 48.0% | 0.191 |
+| Count `100` | 25 | 4.027 | -4.003 | 4.629 | 1.634 | 2.939 | 44.0% | 0.260 |
+
+### 7.2 Selective Prediction & Finding
+- **Selective prediction (`F1`, `s21–25`, $n=120$):** `var_total` reduces MAE at 80% coverage by **18.82%** vs. random (`1.067` vs. `1.315` cells; AURC `0.942` vs. `1.311` random, `0.961` `var_epistemic`, `1.036` `single_member`; Spearman $\rho = 0.435$). Across `in-range (n=100) + all held-out (n=100)`, `var_total` achieves **10.98%** reduction at 80% coverage (AURC `1.309` vs. `2.039` random), where `single_member` (`1.358`) outperforms `var_epistemic` (`1.577`).
+- **Negative finding on epistemic detection of unseen counts:** Unlike defocus shift—where $\sqrt{\mathrm{var}_{\mathrm{epistemic}}}$ jumped nearly fivefold (`1.247` $\rightarrow$ `6.106`)—epistemic disagreement **fails to detect out-of-range cell counts** (`1.269` in-range vs. `1.630` held-out; `1.975` at count `83` vs. `1.634` at count `100`). All five linear regression heads extrapolate smoothly along the same trend while systematically undercounting above the training ceiling (`bias = -4.003` at count `100`), causing calibrated 80% coverage to drop to **44.0%** at count `100` (`60.0%` across `87–100`). Residual error ranking comes from learned aleatoric variance scaling with density (`2.638` $\rightarrow$ `4.509`), not epistemic novelty detection.
+
+---
+
+## 8. Implementation Notes
 
 1. **90°/270° rotation omission in training augmentation (`src/data.py`):** Rectangular `384x288` batches use random H-flip, V-flip (including $180^\circ$ rotation), and Gaussian noise ($\sigma = 0.01$), omitting 90°/270° rotations that swap `(W, H)`.
 2. **Definition of `single_member` in `evaluate.py` (`04_risk_coverage.png`):** All four rejection scores rank $|y - \mu_{\mathrm{ens}}|$ so all curves share the same 100%-coverage MAE (`2.541`) and isolate ranking quality.
@@ -192,7 +213,7 @@ Spearman $\rho = 0.2260$ ($p = 0.0131$).
 
 ---
 
-## 8. Guardrails & Acceptance Criteria Checklist
+## 9. Guardrails & Acceptance Criteria Checklist
 
 - [x] **Guardrail 1:** Zero blurred images (`blur != 1`) in `train`, `val`, or `calibrate.py` fit.
 - [x] **Guardrail 2:** Deterministic sample-index splits in `results/splits.csv` unchanged; zero shared `(well, sample)` pairs across `train`/`val`/`test_infocus`.
@@ -200,3 +221,4 @@ Spearman $\rho = 0.2260$ ($p = 0.0131$).
 - [x] **Guardrail 4:** Existing five ensemble members untouched; Tasks 1–3 computed solely from `results/predictions.parquet`.
 - [x] **Guardrail 5–8:** All 19,200 TIFs parsed, sanity grid verified, seeds fixed, all blur levels and coverage points reported without omission.
 - [x] **All 6 figures (`01–06`) + `00_sanity.png` rendered at 300 dpi and verified.**
+- [x] **Task 4 Count Extrapolation:** Separate 5-member ensemble trained with counts `{87, 91, 96, 100}` held out (`results_extrapolation/`), confirming negative epistemic novelty detection for unseen target values.
