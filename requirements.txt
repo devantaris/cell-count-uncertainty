@@ -1,0 +1,10 @@
+torch==2.14.1
+torchvision==0.29.1
+numpy==2.4.6
+pandas==2.2.3
+pillow==13.0.0
+matplotlib==3.10.0
+scipy==1.16.3
+tqdm==4.67.3
+pyarrow==23.0.1
+pyyaml==6.0.5

@@ -1,0 +1,12 @@
+data/
+*.pt
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.zip
+
+# keep per-member training histories as evidence, drop checkpoints
+runs/*
+!runs/member_*/
+runs/member_*/*
+!runs/member_*/history.csv
